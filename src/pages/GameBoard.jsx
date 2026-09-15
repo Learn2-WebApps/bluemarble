@@ -9,6 +9,7 @@ import GoldenKeyModal from '../components/GoldenKeyModal';
 import StealSelectionModal from '../components/StealSelectionModal';
 import ResultScreen from '../components/ResultScreen';
 import { generateBoard } from '../utils/boardData';
+import { pickTarget } from '../utils/pickTarget';
 import { missions } from '../data/missions';
 import { goldenKeys } from '../data/goldenKeys';
 
@@ -129,7 +130,8 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
           landOwnership: {},
           globalUsedMissions: {},
           targetUsedMissions: {},
-          lastOpponent: {},
+          targetCycle: {},
+          targetRound: null,
           skipTurns: {},
           playerPositions: loadedPlayers.reduce((acc, p) => ({ ...acc, [p.id]: 0 }), {})
         });
@@ -390,39 +392,23 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
     if (space && space.type === 'category') {
       const catMissions = missions[space.name];
       if (catMissions && catMissions.length > 0) {
-        // 자기 자신 제외 + 같은 playerId 중복 제거(안전장치)
+        // 차례 순서를 유지한 채 같은 playerId 중복 제거(안전장치)
         const seenIds = new Set();
-        const otherPlayers = currentPlayers.filter(p => {
-          if (!p || !p.id || p.id === activePlayer.id) return false;
-          if (seenIds.has(p.id)) return false;
+        const roster = currentPlayers.filter(p => {
+          if (!p || !p.id || seenIds.has(p.id)) return false;
           seenIds.add(p.id);
           return true;
         });
 
-        if (otherPlayers.length > 0) {
-          // 후보에서 두 사람을 뺀다.
-          //  - 직전 턴에 지목당한 사람: 같은 사람이 연달아 걸리지 않게
-          //  - 예측자가 직전에 붙었던 상대: 같은 두 사람이 반복해서 붙지 않게
-          // 인원수로 막지 않고, 뺐을 때 후보가 최소 1명 남는 경우에만 적용한다.
-          // 둘 다 빼서 비면 "직전 지목 대상만 제외" 로 한 단계 완화하고,
-          // 그래도 비면 제외 없이 원래 후보를 쓴다. 후보가 0명이 되는 일은 없다.
-          // (2인 방처럼 상대가 원래 1명뿐이면 그 1명이 그대로 남는다.)
-          const lastTargetId = snapData.missionState?.targetPlayerId;
-          const lastOpponentMap = snapData.lastOpponent || {};
-          const lastOpponentId = lastOpponentMap[activePlayer.id] || null;
-
-          let candidates = otherPlayers;
-          if (lastTargetId || lastOpponentId) {
-            const strict = otherPlayers.filter(p => p.id !== lastTargetId && p.id !== lastOpponentId);
-            if (strict.length > 0) {
-              candidates = strict;
-            } else {
-              const relaxed = otherPlayers.filter(p => p.id !== lastTargetId);
-              if (relaxed.length > 0) candidates = relaxed;
-            }
-          }
-
-          const chosenTarget = candidates[Math.floor(Math.random() * candidates.length)];
+        if (roster.some(p => p.id !== activePlayer.id)) {
+          // 규칙과 그 이유는 utils/pickTarget.js 에 있다.
+          const targetCycleMap = snapData.targetCycle || {};
+          const { target: chosenTarget, cycle: myNextCycle, round: nextRound } =
+            pickTarget(roster, activePlayer.id, {
+              cycles: targetCycleMap,
+              round: snapData.targetRound || null,
+              lastTargetId: snapData.missionState?.targetPlayerId || null
+            });
           
           const category = space.name;
           const targetUsedObj = snapData.targetUsedMissions || {};
@@ -460,12 +446,12 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
             [category]: [...globalUsed, chosenMissionIndex]
           };
 
-          // 붙은 두 사람이 서로를 기억한다. 지목이 확정되는 이 지점에서만 갱신한다.
-          nextStateUpdates['lastOpponent'] = {
-            ...lastOpponentMap,
-            [activePlayer.id]: chosenTarget.id,
-            [chosenTarget.id]: activePlayer.id
+          // 예측자의 지목 기록과 이번 바퀴 기록을 갱신한다. 지목당한 사람의 기록은 건드리지 않는다.
+          nextStateUpdates['targetCycle'] = {
+            ...targetCycleMap,
+            [activePlayer.id]: myNextCycle
           };
+          nextStateUpdates['targetRound'] = nextRound;
 
           nextStateUpdates['missionState'] = {
             isOpen: true,
