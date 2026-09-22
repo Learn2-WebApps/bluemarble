@@ -4,11 +4,28 @@ import { collection, doc, setDoc, deleteDoc, updateDoc, onSnapshot } from 'fireb
 import SpaceBackground from '../components/SpaceBackground';
 import ConfirmModal from '../components/ConfirmModal';
 
+const DEFAULT_DURATION_SEC = 600;
+const PRESET_MINUTES = [5, 10, 15, 20];
+const MIN_MINUTES = 1;
+const MAX_MINUTES = 180;
+
+const clampMinutes = (value) => {
+  const n = parseInt(value, 10);
+  if (!n || n < MIN_MINUTES) return MIN_MINUTES;
+  return Math.min(n, MAX_MINUTES);
+};
+
+// 세션에 저장된 제한 시간(초). 예전에 만든 세션은 값이 없으므로 10분으로 본다.
+const getDurationSec = (session) => session?.durationSec ?? DEFAULT_DURATION_SEC;
+
 export default function AdminDashboard({ onBack }) {
   const [sessions, setSessions] = useState([]);
   const [selectedSessionCode, setSelectedSessionCode] = useState(null);
   const [currentTime, setCurrentTime] = useState(Date.now());
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, message: '', onConfirm: null });
+  const [durationMin, setDurationMin] = useState(DEFAULT_DURATION_SEC / 60);
+  const [addMinInput, setAddMinInput] = useState('');
+  const [isAddingTime, setIsAddingTime] = useState(false);
 
   // 1초마다 시간 업데이트 (타이머 렌더링용)
   useEffect(() => {
@@ -31,12 +48,12 @@ export default function AdminDashboard({ onBack }) {
     return () => unsubscribe();
   }, []);
 
-  // 10분이 지나면 세션을 자동으로 종료 상태로 변경
+  // 설정한 제한 시간이 지나면 세션을 자동으로 종료 상태로 변경
   useEffect(() => {
     sessions.forEach(async (session) => {
       if (session.status === 'playing' && session.startedAt) {
         const elapsed = Math.floor((currentTime - session.startedAt) / 1000);
-        if (elapsed >= 600) {
+        if (elapsed >= getDurationSec(session)) {
           try {
             await updateDoc(doc(db, 'sessions', session.code), {
               status: 'ended',
@@ -61,6 +78,7 @@ export default function AdminDashboard({ onBack }) {
         status: 'waiting',
         isStarted: false,
         startedAt: null,
+        durationSec: DEFAULT_DURATION_SEC,
         createdAt: Date.now()
       });
       setSelectedSessionCode(code);
@@ -89,6 +107,15 @@ export default function AdminDashboard({ onBack }) {
   };
 
   const selectedSession = sessions.find(s => s.code === selectedSessionCode);
+
+  // 다른 세션을 고르면 그 세션에 저장된 제한 시간을 입력칸에 채운다
+  useEffect(() => {
+    setIsAddingTime(false);
+    setAddMinInput('');
+    if (!selectedSessionCode) return;
+    const session = sessions.find(s => s.code === selectedSessionCode);
+    if (session) setDurationMin(Math.round(getDurationSec(session) / 60));
+  }, [selectedSessionCode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 선택된 세션의 하위 컬렉션(rooms, 각 room의 players) 구독을 위한 내부 컴포넌트 처리 또는 별도 state
   const [activeRooms, setActiveRooms] = useState([]);
@@ -162,14 +189,35 @@ export default function AdminDashboard({ onBack }) {
 
   const handleStartAll = async () => {
     if (!selectedSession) return;
+    const minutes = clampMinutes(durationMin);
     try {
       await updateDoc(doc(db, 'sessions', selectedSession.code), {
         status: 'playing',
         isStarted: true,
-        startedAt: Date.now()
+        startedAt: Date.now(),
+        durationSec: minutes * 60
       });
+      setDurationMin(minutes);
     } catch (error) {
       console.error("Error starting game: ", error);
+    }
+  };
+
+  // 진행 중인 게임에 시간을 더한다 (제한 시간 자체를 늘리는 방식)
+  const handleAddTime = async () => {
+    if (!selectedSession) return;
+    const added = parseInt(addMinInput, 10);
+    if (!added || added <= 0) return;
+    const nextSec = Math.min(getDurationSec(selectedSession) + added * 60, MAX_MINUTES * 60);
+    try {
+      await updateDoc(doc(db, 'sessions', selectedSession.code), {
+        durationSec: nextSec
+      });
+      setDurationMin(Math.round(nextSec / 60));
+      setAddMinInput('');
+      setIsAddingTime(false);
+    } catch (error) {
+      console.error("Error adding time: ", error);
     }
   };
 
@@ -193,10 +241,11 @@ export default function AdminDashboard({ onBack }) {
   };
 
   // 타이머 계산
-  const getRemainingTime = (startedAt) => {
-    if (!startedAt) return 600;
-    const elapsed = Math.floor((currentTime - startedAt) / 1000);
-    return Math.max(0, 600 - elapsed);
+  const getRemainingTime = (session) => {
+    const total = getDurationSec(session);
+    if (!session?.startedAt) return total;
+    const elapsed = Math.floor((currentTime - session.startedAt) / 1000);
+    return Math.max(0, total - elapsed);
   };
 
   const formatTime = (seconds) => {
@@ -204,6 +253,42 @@ export default function AdminDashboard({ onBack }) {
     const s = seconds % 60;
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
+
+  // 게임 시작 전 제한 시간 설정 (프리셋 + 직접 입력)
+  const renderDurationPicker = () => (
+    <div style={styles.durationBox}>
+      <h3 style={styles.durationTitle}>⏱ 게임 시간 설정</h3>
+      <div style={styles.presetRow}>
+        {PRESET_MINUTES.map(min => (
+          <button
+            key={min}
+            className="btn-wobbly"
+            style={{
+              ...styles.presetBtn,
+              backgroundColor: durationMin === min ? 'var(--color-blue)' : 'var(--color-white)',
+              color: durationMin === min ? 'white' : 'var(--color-black)',
+            }}
+            onClick={() => setDurationMin(min)}
+          >
+            {min}분
+          </button>
+        ))}
+      </div>
+      <div style={styles.directRow}>
+        <span style={{ fontWeight: 'bold' }}>직접 입력</span>
+        <input
+          type="number"
+          min={MIN_MINUTES}
+          max={MAX_MINUTES}
+          value={durationMin}
+          onChange={(e) => setDurationMin(e.target.value)}
+          onBlur={(e) => setDurationMin(clampMinutes(e.target.value))}
+          style={styles.minuteInput}
+        />
+        <span style={{ fontWeight: 'bold' }}>분</span>
+      </div>
+    </div>
+  );
 
   return (
     <div className="admin-mode" style={styles.container}>
@@ -297,27 +382,61 @@ export default function AdminDashboard({ onBack }) {
 
                 <div style={styles.actionArea}>
                   {selectedSession.status === 'playing' ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%', gap: '15px' }}>
+                    <div style={styles.actionColumn}>
                       <div style={styles.playingNotice}>
-                        ⏳ 게임 진행 중: {formatTime(getRemainingTime(selectedSession.startedAt))}
+                        ⏳ 게임 진행 중: {formatTime(getRemainingTime(selectedSession))}
                       </div>
+                      {isAddingTime ? (
+                        <div style={styles.addTimeRow}>
+                          <span style={{ fontWeight: 'bold' }}>몇 분 추가할까요?</span>
+                          <input
+                            type="number"
+                            min={MIN_MINUTES}
+                            max={MAX_MINUTES}
+                            value={addMinInput}
+                            autoFocus
+                            onChange={(e) => setAddMinInput(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Enter') handleAddTime(); }}
+                            style={styles.minuteInput}
+                          />
+                          <span style={{ fontWeight: 'bold' }}>분</span>
+                          <button className="btn-wobbly" style={styles.addTimeConfirmBtn} onClick={handleAddTime}>
+                            추가
+                          </button>
+                          <button
+                            className="btn-wobbly"
+                            style={styles.addTimeCancelBtn}
+                            onClick={() => { setIsAddingTime(false); setAddMinInput(''); }}
+                          >
+                            취소
+                          </button>
+                        </div>
+                      ) : (
+                        <button className="btn-wobbly" style={styles.addTimeBtn} onClick={() => setIsAddingTime(true)}>
+                          ⏱ 시간 추가
+                        </button>
+                      )}
                       <button className="btn-wobbly" style={styles.endGameBtn} onClick={handleEndGame}>
                         게임 강제 종료 🛑
                       </button>
                     </div>
                   ) : selectedSession.status === 'ended' ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%', gap: '15px' }}>
+                    <div style={styles.actionColumn}>
                       <div style={{ ...styles.playingNotice, backgroundColor: '#555', color: 'white' }}>
                         종료된 게임입니다.
                       </div>
+                      {renderDurationPicker()}
                       <button className="btn-wobbly" style={styles.startAllBtn} onClick={handleStartAll}>
                         다시 게임 시작 🚀
                       </button>
                     </div>
                   ) : (
-                    <button className="btn-wobbly" style={styles.startAllBtn} onClick={handleStartAll}>
-                      전체 방 게임 시작 🚀
-                    </button>
+                    <div style={styles.actionColumn}>
+                      {renderDurationPicker()}
+                      <button className="btn-wobbly" style={styles.startAllBtn} onClick={handleStartAll}>
+                        전체 방 게임 시작 🚀
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>
@@ -521,6 +640,84 @@ const styles = {
     marginTop: '30px',
     display: 'flex',
     justifyContent: 'center',
+  },
+  actionColumn: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    width: '100%',
+    gap: '15px',
+  },
+  durationBox: {
+    width: '100%',
+    maxWidth: '500px',
+    backgroundColor: 'var(--color-mint)',
+    border: '3px solid var(--color-black)',
+    borderRadius: '15px',
+    padding: '15px 20px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  durationTitle: {
+    margin: 0,
+    fontSize: '1.1rem',
+  },
+  presetRow: {
+    display: 'flex',
+    gap: '10px',
+    flexWrap: 'wrap',
+  },
+  presetBtn: {
+    flex: 1,
+    minWidth: '70px',
+    padding: '10px 0',
+    fontSize: '1rem',
+  },
+  directRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  minuteInput: {
+    width: '80px',
+    padding: '8px 10px',
+    fontSize: '1rem',
+    fontFamily: 'inherit',
+    border: '3px solid var(--color-black)',
+    borderRadius: '10px',
+    textAlign: 'center',
+  },
+  addTimeRow: {
+    width: '100%',
+    maxWidth: '500px',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: '10px',
+    flexWrap: 'wrap',
+    backgroundColor: 'var(--color-mint)',
+    border: '3px solid var(--color-black)',
+    borderRadius: '15px',
+    padding: '15px',
+  },
+  addTimeBtn: {
+    backgroundColor: 'var(--color-yellow)',
+    fontSize: '1.2rem',
+    padding: '15px 30px',
+    width: '100%',
+    maxWidth: '500px',
+  },
+  addTimeConfirmBtn: {
+    backgroundColor: 'var(--color-blue)',
+    color: 'white',
+    padding: '10px 20px',
+    fontSize: '1rem',
+  },
+  addTimeCancelBtn: {
+    backgroundColor: 'var(--color-white)',
+    padding: '10px 20px',
+    fontSize: '1rem',
   },
   startAllBtn: {
     backgroundColor: 'var(--color-red)',

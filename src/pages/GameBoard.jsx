@@ -82,17 +82,22 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
     }
 
     if (!sessionInfo?.startedAt || isGameOver) return;
-    
-    const timer = setInterval(() => {
+
+    // 제한 시간은 관리자가 세션마다 정한다 (값이 없는 예전 세션은 10분)
+    const durationSec = sessionInfo.durationSec ?? 600;
+
+    const tick = () => {
       const elapsed = Math.floor((Date.now() - sessionInfo.startedAt) / 1000);
-      const remaining = Math.max(0, 600 - elapsed);
+      const remaining = Math.max(0, durationSec - elapsed);
       setTimeLeft(remaining);
       if (remaining <= 0) {
         setIsGameOver(true);
       }
-    }, 1000);
+    };
+    tick(); // 시간이 바뀌면 1초 기다리지 않고 바로 반영
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [sessionInfo?.startedAt, sessionInfo?.status, isGameOver]);
+  }, [sessionInfo?.startedAt, sessionInfo?.status, sessionInfo?.durationSec, isGameOver]);
 
   const formatTime = (seconds) => {
     const m = Math.floor(seconds / 60);
