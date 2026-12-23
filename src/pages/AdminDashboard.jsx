@@ -18,12 +18,40 @@ const clampMinutes = (value) => {
 // 세션에 저장된 제한 시간(초). 예전에 만든 세션은 값이 없으므로 10분으로 본다.
 const getDurationSec = (session) => session?.durationSec ?? DEFAULT_DURATION_SEC;
 
+// 진행 방식. 모드는 사람이 아니라 세션에 붙는 속성이다. 같은 방에서 참가자마다
+// 다른 모드를 고르면 게임이 성립하지 않으므로 강사가 세션 단위로 정하고,
+// 참가자는 코드만 입력하면 그 모드로 들어온다.
+//
+// 세션을 만들면 mode 는 비어 있고, 강사가 먼저 진행 방식을 고르고 나서야
+// 방 관리 화면으로 넘어간다. 한 번 정하면 그 세션에서는 바꿀 수 없다.
+// (모드를 바꾸려면 세션을 새로 만든다. 도중에 바뀌면 진행 중인 미션이 깨진다.)
+const MODES = [
+  {
+    id: 'duo',
+    label: '1:1 예측',
+    desc: '주사위를 굴린 사람이 지목된 1명의 답을 맞힙니다.',
+    hint: '기존 방식. 나머지는 구경합니다.',
+    emoji: '🎯',
+  },
+  {
+    id: 'group',
+    label: '다 같이 맞히기',
+    desc: '주사위를 굴린 사람이 주인공이 되고, 나머지 전원이 각자 그 답을 예측합니다.',
+    hint: '서로 토의하게 됩니다. 합의는 필요 없습니다.',
+    emoji: '🗣',
+  },
+];
+const getMode = (session) => session?.mode || null;
+const modeLabel = (session) => MODES.find(m => m.id === getMode(session))?.label ?? '미정';
+
 export default function AdminDashboard({ onBack }) {
   const [sessions, setSessions] = useState([]);
   const [selectedSessionCode, setSelectedSessionCode] = useState(null);
   const [currentTime, setCurrentTime] = useState(Date.now());
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, message: '', onConfirm: null });
   const [durationMin, setDurationMin] = useState(DEFAULT_DURATION_SEC / 60);
+  // 모드 선택 화면에서 고르는 중인 값. 확정 전까지는 Firestore 에 쓰지 않는다.
+  const [pendingMode, setPendingMode] = useState(null);
   const [addMinInput, setAddMinInput] = useState('');
   const [isAddingTime, setIsAddingTime] = useState(false);
 
@@ -79,6 +107,8 @@ export default function AdminDashboard({ onBack }) {
         isStarted: false,
         startedAt: null,
         durationSec: DEFAULT_DURATION_SEC,
+        // 진행 방식은 아직 미정. 강사가 다음 화면에서 고른다.
+        mode: null,
         createdAt: Date.now()
       });
       setSelectedSessionCode(code);
@@ -114,7 +144,10 @@ export default function AdminDashboard({ onBack }) {
     setAddMinInput('');
     if (!selectedSessionCode) return;
     const session = sessions.find(s => s.code === selectedSessionCode);
-    if (session) setDurationMin(Math.round(getDurationSec(session) / 60));
+    if (session) {
+      setDurationMin(Math.round(getDurationSec(session) / 60));
+      setPendingMode(getMode(session));
+    }
   }, [selectedSessionCode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 선택된 세션의 하위 컬렉션(rooms, 각 room의 players) 구독을 위한 내부 컴포넌트 처리 또는 별도 state
@@ -290,6 +323,64 @@ export default function AdminDashboard({ onBack }) {
     </div>
   );
 
+  // 진행 방식을 확정한다. 이 세션에서는 다시 바꿀 수 없다.
+  const handleConfirmMode = async () => {
+    if (!selectedSession || !pendingMode) return;
+    try {
+      await updateDoc(doc(db, 'sessions', selectedSession.code), { mode: pendingMode });
+    } catch (error) {
+      console.error("Error setting mode: ", error);
+    }
+  };
+
+  // 세션을 만든 직후 거치는 첫 화면. 진행 방식을 고르기 전에는 방 관리로 넘어가지 않는다.
+  const renderModeSelect = () => (
+    <div style={styles.sessionDetail}>
+      <h2 style={styles.detailTitle}>
+        현재 세션: <span style={styles.highlightCode}>{selectedSession.code}</span>
+      </h2>
+
+      <div style={styles.modeIntro}>
+        <h3 style={{ margin: 0, fontSize: '1.4rem' }}>🎲 진행 방식을 먼저 정해주세요</h3>
+        <p style={styles.modeIntroSub}>한 번 정하면 이 세션에서는 바꿀 수 없습니다.</p>
+      </div>
+
+      <div style={styles.modeCardGrid}>
+        {MODES.map(m => {
+          const picked = pendingMode === m.id;
+          return (
+            <div
+              key={m.id}
+              className="card-wobbly wobbly-hover"
+              style={{
+                ...styles.modeCard,
+                backgroundColor: picked ? 'var(--color-mint)' : 'var(--color-white)',
+                border: picked ? '5px solid var(--color-blue)' : '3px solid var(--color-black)',
+              }}
+              onClick={() => setPendingMode(m.id)}
+            >
+              <div style={{ fontSize: '2.5rem', lineHeight: 1 }}>{m.emoji}</div>
+              <h4 style={styles.modeCardTitle}>{m.label}</h4>
+              <p style={styles.modeCardDesc}>{m.desc}</p>
+              <p style={styles.modeCardHint}>{m.hint}</p>
+            </div>
+          );
+        })}
+      </div>
+
+      <div style={styles.actionArea}>
+        <button
+          className="btn-wobbly"
+          style={{ ...styles.startAllBtn, opacity: pendingMode ? 1 : 0.5 }}
+          disabled={!pendingMode}
+          onClick={handleConfirmMode}
+        >
+          이 방식으로 진행 ▶
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="admin-mode" style={styles.container}>
       <SpaceBackground />
@@ -341,12 +432,15 @@ export default function AdminDashboard({ onBack }) {
 
           {/* 우측 패널: 세션 상세 설정 */}
           <div className="card-wobbly admin-right-panel" style={styles.rightPanel}>
-            {selectedSession ? (
+            {selectedSession && !getMode(selectedSession) ? (
+              renderModeSelect()
+            ) : selectedSession ? (
               <div style={styles.sessionDetail}>
                 <h2 style={styles.detailTitle}>
                   현재 세션: <span style={styles.highlightCode}>{selectedSession.code}</span>
+                  <span style={styles.modeTag}>{modeLabel(selectedSession)}</span>
                 </h2>
-                
+
                 <div style={styles.roomControl}>
                   <h3 style={{ margin: 0 }}>방 관리 (총 {activeRooms.length}개)</h3>
                 </div>
@@ -385,6 +479,9 @@ export default function AdminDashboard({ onBack }) {
                     <div style={styles.actionColumn}>
                       <div style={styles.playingNotice}>
                         ⏳ 게임 진행 중: {formatTime(getRemainingTime(selectedSession))}
+                        <div style={{ fontSize: '1rem', fontWeight: 'normal', marginTop: '6px', opacity: 0.9 }}>
+                          진행 방식: {modeLabel(selectedSession)}
+                        </div>
                       </div>
                       {isAddingTime ? (
                         <div style={styles.addTimeRow}>
@@ -425,6 +522,7 @@ export default function AdminDashboard({ onBack }) {
                       <div style={{ ...styles.playingNotice, backgroundColor: '#555', color: 'white' }}>
                         종료된 게임입니다.
                       </div>
+
                       {renderDurationPicker()}
                       <button className="btn-wobbly" style={styles.startAllBtn} onClick={handleStartAll}>
                         다시 게임 시작 🚀
@@ -432,6 +530,7 @@ export default function AdminDashboard({ onBack }) {
                     </div>
                   ) : (
                     <div style={styles.actionColumn}>
+
                       {renderDurationPicker()}
                       <button className="btn-wobbly" style={styles.startAllBtn} onClick={handleStartAll}>
                         전체 방 게임 시작 🚀
@@ -607,6 +706,60 @@ const styles = {
     gap: '15px',
     flex: 1,
     alignContent: 'start',
+  },
+  modeTag: {
+    marginLeft: '15px',
+    fontSize: '1rem',
+    backgroundColor: 'var(--color-blue)',
+    color: 'white',
+    padding: '6px 16px',
+    borderRadius: '15px',
+    border: '3px solid var(--color-black)',
+    display: 'inline-block',
+    verticalAlign: 'middle',
+    whiteSpace: 'nowrap',
+  },
+  modeIntro: {
+    textAlign: 'center',
+    marginBottom: '25px',
+  },
+  modeIntroSub: {
+    margin: '8px 0 0 0',
+    color: '#666',
+    fontFamily: '"Noto Sans KR", "Apple SD Gothic Neo", sans-serif',
+  },
+  modeCardGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))',
+    gap: '20px',
+    alignContent: 'start',
+  },
+  modeCard: {
+    padding: '25px 20px',
+    textAlign: 'center',
+    cursor: 'pointer',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  modeCardTitle: {
+    margin: 0,
+    fontSize: '1.4rem',
+  },
+  modeCardDesc: {
+    margin: 0,
+    fontSize: '1rem',
+    lineHeight: 1.5,
+    wordBreak: 'keep-all',
+    fontFamily: '"Noto Sans KR", "Apple SD Gothic Neo", sans-serif',
+  },
+  modeCardHint: {
+    margin: 0,
+    fontSize: '0.9rem',
+    color: '#666',
+    wordBreak: 'keep-all',
+    fontFamily: '"Noto Sans KR", "Apple SD Gothic Neo", sans-serif',
   },
   roomCard: {
     backgroundColor: 'var(--color-white)',

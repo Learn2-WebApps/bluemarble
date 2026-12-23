@@ -5,6 +5,7 @@ import SpaceBackground from '../components/SpaceBackground';
 import BoardSpace from '../components/BoardSpace';
 import Dice from '../components/Dice';
 import MissionModal from '../components/MissionModal';
+import GroupMissionModal from '../components/GroupMissionModal';
 import GoldenKeyModal from '../components/GoldenKeyModal';
 import StealSelectionModal from '../components/StealSelectionModal';
 import ResultScreen from '../components/ResultScreen';
@@ -19,6 +20,10 @@ import { goldenKeys } from '../data/goldenKeys';
 //   currentTurnIndex : 지금 차례인 사람의 인덱스
 //   roster           : joinedAt 순으로 정렬된 플레이어 배열
 //   skipMap          : { playerId: 남은 쉬기 횟수 }. 없으면 {} 로 본다.
+// 미션이 열린 뒤 전원이 답을 낼 때까지 주는 시간. 전체 제한 시간 안에 포함되며
+// 타이머를 멈추지 않는다. 한 명이 이탈해도 턴이 영영 멈추지 않게 하는 안전장치이기도 하다.
+const MISSION_LIMIT_MS = 60 * 1000;
+
 function computeNextTurn(currentTurnIndex, roster, skipMap) {
   const total = roster ? roster.length : 0;
   if (total === 0) return { turnIndex: 0, skipTurns: { ...(skipMap || {}) } };
@@ -55,6 +60,8 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
   const lastKeyTrigger = useRef(null);
   const isRollingRef = useRef(false);
   const resolvingMissionRef = useRef(null);
+  // 진행 방식. 애니메이션 콜백 안에서도 최신 값을 읽어야 해서 ref 로 둔다.
+  const modeRef = useRef('duo');
 
   const gameStateRef = doc(db, 'sessions', code, 'rooms', roomId, 'gameState', 'state');
 
@@ -72,6 +79,13 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
     });
     return () => unsub();
   }, [code]);
+
+  // 모드는 강사가 세션 단위로 정한다. 값이 없는 예전 세션은 1:1 이다.
+  const mode = sessionInfo?.mode ?? 'duo';
+  const isGroupMode = mode === 'group';
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   // Timer logic & Admin End Game Check
   useEffect(() => {
@@ -219,6 +233,7 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
   useEffect(() => {
     const ms = gameState?.missionState;
     if (!ms || !ms.data) return;
+    if (isGroupMode) return; // 그룹 모드는 아래 전용 트랜잭션이 처리한다
     if (ms.prediction === null || ms.actualAnswer === null) return;
     if (ms.prediction !== ms.actualAnswer) return;
     if (ms.isResolved) return;
@@ -260,7 +275,128 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
       console.error('미션 깃발 반영 실패:', err);
       resolvingMissionRef.current = null; // 실패 시 재시도 허용
     });
-  }, [gameState]);
+  }, [gameState, isGroupMode]);
+
+  // 마감 시각을 넘겼는지 확인하기 위한 1초 틱. 시간 경과는 gameState 변화를 일으키지
+  // 않으므로 별도 타이머 없이는 아래 두 effect 가 깨어나지 못한다.
+  const [missionTick, setMissionTick] = useState(Date.now());
+  useEffect(() => {
+    if (!gameState?.missionState?.isOpen) return;
+    const t = setInterval(() => setMissionTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [gameState?.missionState?.isOpen]);
+
+  // 그룹 모드 깃발 지급.
+  //   - 맞힌 사람 전원에게 +1
+  //   - 예측자 전원이 제출했고, 전부 같은 답이고, 그게 정답이면 전원에게 +1 추가(만장일치 보너스)
+  // 주인공 답이 나오고 "전원 제출" 또는 "시간 초과" 중 하나가 되면 확정한다.
+  // 1:1 과 마찬가지로 isResolved 를 트랜잭션 안에서 검사·기록해 중복 지급을 막는다.
+  useEffect(() => {
+    if (!isGroupMode) return;
+    const ms = gameState?.missionState;
+    if (!ms || !ms.data || !ms.isOpen || ms.isResolved) return;
+    if (ms.actualAnswer === null || ms.actualAnswer === undefined) return;
+
+    const predictorIds = ms.predictorIds || [];
+    const predictions = ms.predictions || {};
+    const allSubmitted = predictorIds.every(id => predictions[id] !== undefined);
+    const timeUp = ms.deadlineAt ? missionTick >= ms.deadlineAt : false;
+    if (!allSubmitted && !timeUp) return;
+
+    // 모든 참가자가 동시에 같은 문서를 쓰면 트랜잭션이 서로 충돌한다(failed-precondition).
+    // 평소에는 주인공 한 명만 쓰고, 주인공이 이탈한 경우에 대비해 나머지는 마감 3초 뒤에만
+    // 보조로 시도한다. 그때는 이미 isResolved 라 트랜잭션 안에서 조용히 빠져나간다.
+    const amHero = ms.activePlayerId === playerId;
+    if (!amHero && (!ms.deadlineAt || missionTick < ms.deadlineAt + 3000)) return;
+
+    const missionKey = `group-${ms.activePlayerId}-${ms.spaceId}`;
+    if (resolvingMissionRef.current === missionKey) return;
+    resolvingMissionRef.current = missionKey;
+
+    runTransaction(db, async (tx) => {
+      const snap = await tx.get(gameStateRef);
+      if (!snap.exists()) return;
+      const cur = snap.data();
+      const curMs = cur.missionState;
+
+      // 여러 브라우저가 동시에 시도해도 최초 1회만 통과하도록 서버 값으로 재검증한다.
+      if (!curMs || curMs.isResolved || !curMs.isOpen) return;
+      if (curMs.spaceId !== ms.spaceId || curMs.activePlayerId !== ms.activePlayerId) return;
+      if (curMs.actualAnswer === null || curMs.actualAnswer === undefined) return;
+
+      const curPredictorIds = curMs.predictorIds || [];
+      const curPredictions = curMs.predictions || {};
+      const curAllSubmitted = curPredictorIds.every(id => curPredictions[id] !== undefined);
+      const curTimeUp = curMs.deadlineAt ? Date.now() >= curMs.deadlineAt : false;
+      if (!curAllSubmitted && !curTimeUp) return;
+
+      const correctIds = curPredictorIds.filter(id => curPredictions[id] === curMs.actualAnswer);
+
+      // 만장일치 보너스. 시간 초과로 한 명이라도 빠지면 성립하지 않는다.
+      const submitted = curPredictorIds
+        .filter(id => curPredictions[id] !== undefined)
+        .map(id => curPredictions[id]);
+      const isUnanimous =
+        curAllSubmitted &&
+        submitted.length > 0 &&
+        submitted.every(v => v === submitted[0]) &&
+        submitted[0] === curMs.actualAnswer;
+
+      // 깊은 복사: 칸별 소유 맵까지 새 객체로 만들어 state 직접 변경을 피한다.
+      const prevOwnership = cur.landOwnership || {};
+      const newOwnership = {};
+      Object.keys(prevOwnership).forEach((k) => {
+        newOwnership[k] = { ...prevOwnership[k] };
+      });
+
+      // 아무도 못 맞힌 턴이면 깃발 맵은 건드리지 않고 해결 표시만 남긴다.
+      if (correctIds.length === 0) {
+        tx.update(gameStateRef, { 'missionState.isResolved': true });
+        return;
+      }
+
+      const sid = curMs.spaceId;
+      if (!newOwnership[sid]) newOwnership[sid] = {};
+      const gain = isUnanimous ? 2 : 1;
+      correctIds.forEach((id) => {
+        newOwnership[sid][id] = (newOwnership[sid][id] || 0) + gain;
+      });
+
+      tx.update(gameStateRef, {
+        landOwnership: newOwnership,
+        'missionState.isResolved': true
+      });
+    }).catch((err) => {
+      console.error('그룹 미션 깃발 반영 실패:', err);
+      resolvingMissionRef.current = null; // 실패 시 재시도 허용
+    });
+  }, [gameState, missionTick, isGroupMode]);
+
+  // 턴 교착 방지.
+  //   - 1:1: 마감까지 양쪽이 답하지 않으면 미션을 닫고 턴을 넘긴다.
+  //   - 그룹: 결과 공개 후에도 주인공이 턴을 넘기지 않으면(이탈 등) 자동으로 넘긴다.
+  // 여러 클라이언트가 동시에 써도 같은 gameState 에서 같은 다음 차례를 계산하므로
+  // 결과가 같고, 미션이 닫힌 뒤에는 조건이 깨져 더 이상 실행되지 않는다.
+  useEffect(() => {
+    const ms = gameState?.missionState;
+    if (!ms || !ms.isOpen || !ms.deadlineAt || players.length === 0) return;
+
+    // 주인공(= 차례 주인)이 먼저 처리하고, 나머지는 5초 뒤에만 거든다.
+    // 모두가 동시에 쓰면 같은 값이라 결과는 같지만 불필요한 쓰기가 쏟아진다.
+    const amHero = ms.activePlayerId === playerId;
+    const graceMs = (isGroupMode ? 45 * 1000 : 0) + (amHero ? 0 : 5000);
+    if (missionTick < ms.deadlineAt + graceMs) return;
+    // 그룹 모드는 깃발이 확정된 뒤에만 넘긴다. (지급 전에 닫으면 점수가 날아간다)
+    if (isGroupMode && !ms.isResolved) return;
+
+    const nextTurn = computeNextTurn(gameState.turnIndex, players, gameState.skipTurns);
+    updateDoc(gameStateRef, {
+      'missionState.isOpen': false,
+      turnIndex: nextTurn.turnIndex,
+      skipTurns: nextTurn.skipTurns,
+      'diceState.isRolling': false
+    }).catch((err) => console.error('미션 시간 초과 처리 실패:', err));
+  }, [gameState, missionTick, players, isGroupMode]);
 
   const playLocalDiceAnimation = (face, turnIndex, snapData) => {
     // Visual movement logic
@@ -406,15 +542,26 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
         });
 
         if (roster.some(p => p.id !== activePlayer.id)) {
-          // 규칙과 그 이유는 utils/pickTarget.js 에 있다.
+          const isGroup = modeRef.current === 'group';
+
+          // 그룹 모드에서는 주사위를 굴린 사람이 곧 문제의 주인공이라 지목 자체가 없다.
+          // 그래서 pickTarget(공평한 지목 순환)은 1:1 모드에서만 쓴다.
           const targetCycleMap = snapData.targetCycle || {};
-          const { target: chosenTarget, cycle: myNextCycle, round: nextRound } =
-            pickTarget(roster, activePlayer.id, {
+          let chosenTarget = activePlayer;
+          let myNextCycle = null;
+          let nextRound = snapData.targetRound || null;
+          if (!isGroup) {
+            // 규칙과 그 이유는 utils/pickTarget.js 에 있다.
+            const picked = pickTarget(roster, activePlayer.id, {
               cycles: targetCycleMap,
               round: snapData.targetRound || null,
               lastTargetId: snapData.missionState?.targetPlayerId || null
             });
-          
+            chosenTarget = picked.target;
+            myNextCycle = picked.cycle;
+            nextRound = picked.round;
+          }
+
           const category = space.name;
           const targetUsedObj = snapData.targetUsedMissions || {};
           const globalUsedObj = snapData.globalUsedMissions || {};
@@ -452,23 +599,37 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
           };
 
           // 예측자의 지목 기록과 이번 바퀴 기록을 갱신한다. 지목당한 사람의 기록은 건드리지 않는다.
-          nextStateUpdates['targetCycle'] = {
-            ...targetCycleMap,
-            [activePlayer.id]: myNextCycle
-          };
-          nextStateUpdates['targetRound'] = nextRound;
+          // 그룹 모드에는 지목이 없으므로 이 기록도 남기지 않는다.
+          if (!isGroup) {
+            nextStateUpdates['targetCycle'] = {
+              ...targetCycleMap,
+              [activePlayer.id]: myNextCycle
+            };
+            nextStateUpdates['targetRound'] = nextRound;
+          }
 
-          nextStateUpdates['missionState'] = {
+          const baseMission = {
             isOpen: true,
             activePlayerId: activePlayer.id,
+            // 그룹 모드에서는 주인공이 곧 주사위를 굴린 사람이다.
             targetPlayerId: chosenTarget.id,
             data: { ...randomMission, category: space.name, color: space.color },
             spaceId: finalPos,
-            prediction: null,
             actualAnswer: null,
+            deadlineAt: Date.now() + MISSION_LIMIT_MS,
             isResolved: false
           };
-          
+
+          nextStateUpdates['missionState'] = isGroup
+            ? {
+                ...baseMission,
+                // 예측자 명단을 이 시점에 고정한다. 도중에 누가 들어오거나 나가도
+                // "전원 제출" 판정과 만장일치 판정이 흔들리지 않게 하기 위함이다.
+                predictorIds: roster.filter(p => p.id !== activePlayer.id).map(p => p.id),
+                predictions: {}
+              }
+            : { ...baseMission, prediction: null };
+
           await updateDoc(gameStateRef, nextStateUpdates);
           return; // Wait for mission resolution
         }
@@ -660,15 +821,28 @@ export default function GameBoard({ sessionData, onBack, onHome }) {
         </div>
       </div>
       
-      <MissionModal 
-        isOpen={gameState.missionState.isOpen}
-        missionState={gameState.missionState}
-        players={players}
-        myPlayerId={playerId}
-        gameStateRef={gameStateRef}
-        onClose={handleMissionFailOrClose}
-        onSuccess={handleMissionSuccess}
-      />
+      {/* 모드별로 완전히 다른 컴포넌트를 쓴다. 한쪽을 고쳐도 다른 쪽이 영향받지 않게
+          모달 내부에는 모드 분기를 두지 않았다. */}
+      {isGroupMode ? (
+        <GroupMissionModal
+          isOpen={gameState.missionState.isOpen}
+          missionState={gameState.missionState}
+          players={players}
+          myPlayerId={playerId}
+          gameStateRef={gameStateRef}
+          onClose={handleMissionFailOrClose}
+        />
+      ) : (
+        <MissionModal
+          isOpen={gameState.missionState.isOpen}
+          missionState={gameState.missionState}
+          players={players}
+          myPlayerId={playerId}
+          gameStateRef={gameStateRef}
+          onClose={handleMissionFailOrClose}
+          onSuccess={handleMissionSuccess}
+        />
+      )}
       
       <GoldenKeyModal
         isOpen={gameState.goldenKeyState?.isOpen}
