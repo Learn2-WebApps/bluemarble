@@ -17,3 +17,9 @@ export function createInitialGameState(playerIds) {
     playerPositions: Object.fromEntries(playerIds.map((id) => [id, 0]))
   };
 }
+
+// 방 전체의 깃발 개수. landOwnership 은 { 칸번호: { playerId: 개수 } } 모양이다.
+export const countFlags = (landOwnership) =>
+  Object.values(landOwnership || {})
+    .flatMap((owners) => Object.values(owners))
+    .reduce((sum, n) => sum + n, 0);

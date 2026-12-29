@@ -3,7 +3,7 @@ import { db } from '../firebase';
 import { collection, doc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, writeBatch, deleteField } from 'firebase/firestore';
 import SpaceBackground from '../components/SpaceBackground';
 import ConfirmModal from '../components/ConfirmModal';
-import { createInitialGameState } from '../utils/gameState';
+import { createInitialGameState, countFlags } from '../utils/gameState';
 import {
   DEFAULT_CAPACITY, MIN_CAPACITY, MAX_CAPACITY, clampCapacity, getSessionCapacity, getRoomCapacity
 } from '../utils/capacity';
@@ -185,11 +185,13 @@ export default function AdminDashboard({ onBack }) {
   // 선택된 세션의 하위 컬렉션(rooms, 각 room의 players) 구독을 위한 내부 컴포넌트 처리 또는 별도 state
   const [activeRooms, setActiveRooms] = useState([]);
   const [playerCounts, setPlayerCounts] = useState({});
+  const [flagCounts, setFlagCounts] = useState({}); // 방별 깃발 합계
 
   useEffect(() => {
     if (!selectedSessionCode) {
       setActiveRooms([]);
       setPlayerCounts({});
+      setFlagCounts({});
       return;
     }
     
@@ -212,14 +214,22 @@ export default function AdminDashboard({ onBack }) {
   useEffect(() => {
     if (!selectedSessionCode || !activeRoomIds) return;
 
-    const unsubscribes = activeRoomIds.split(',').map(roomId => {
-      const playersRef = collection(db, 'sessions', selectedSessionCode, 'rooms', roomId, 'players');
-      return onSnapshot(playersRef, (snap) => {
-        setPlayerCounts(prev => ({
-          ...prev,
-          [roomId]: snap.size
-        }));
-      });
+    const unsubscribes = activeRoomIds.split(',').flatMap(roomId => {
+      const roomRef = doc(db, 'sessions', selectedSessionCode, 'rooms', roomId);
+      return [
+        onSnapshot(collection(roomRef, 'players'), (snap) => {
+          setPlayerCounts(prev => ({
+            ...prev,
+            [roomId]: snap.size
+          }));
+        }),
+        onSnapshot(doc(roomRef, 'gameState', 'state'), (snap) => {
+          setFlagCounts(prev => ({
+            ...prev,
+            [roomId]: countFlags(snap.data()?.landOwnership)
+          }));
+        })
+      ];
     });
 
     return () => {
@@ -548,6 +558,10 @@ export default function AdminDashboard({ onBack }) {
                         disabled={selectedSession.status === 'playing'}
                         onChange={(next) => handleRoomCapacity(room.id, next)}
                       />
+                      {/* 게임 중과 종료 후에만. 다시 시작하면 0 으로 돌아간다 */}
+                      {['playing', 'ended'].includes(selectedSession.status) && (
+                        <div style={styles.flagCount}>🚩 {flagCounts[room.id] || 0}개</div>
+                      )}
                     </div>
                   ))}
                   
@@ -910,6 +924,12 @@ const styles = {
     justifyContent: 'center',
     alignItems: 'center',
     padding: 0,
+  },
+  flagCount: {
+    marginTop: '8px',
+    fontSize: '1.5rem',
+    fontWeight: 'bold',
+    whiteSpace: 'nowrap',
   },
   participantCount: {
     fontSize: '1.2rem',
