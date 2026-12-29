@@ -1,8 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { collection, doc, setDoc, deleteDoc, updateDoc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, writeBatch, deleteField } from 'firebase/firestore';
 import SpaceBackground from '../components/SpaceBackground';
 import ConfirmModal from '../components/ConfirmModal';
+import { createInitialGameState } from '../utils/gameState';
+import {
+  DEFAULT_CAPACITY, MIN_CAPACITY, MAX_CAPACITY, clampCapacity, getSessionCapacity, getRoomCapacity
+} from '../utils/capacity';
 
 const DEFAULT_DURATION_SEC = 600;
 const PRESET_MINUTES = [5, 10, 15, 20];
@@ -43,6 +47,33 @@ const MODES = [
 ];
 const getMode = (session) => session?.mode || null;
 const modeLabel = (session) => MODES.find(m => m.id === getMode(session))?.label ?? '미정';
+
+// 인원 조절용 − 숫자 + 버튼
+function Stepper({ value, min = MIN_CAPACITY, disabled, onChange, small, label, text }) {
+  const btn = (delta, sign, blocked) => (
+    <button
+      type="button"
+      aria-label={`${label} ${delta > 0 ? '늘리기' : '줄이기'}`}
+      disabled={disabled || blocked}
+      onClick={() => onChange(clampCapacity(value + delta))}
+      style={{
+        ...styles.stepBtn,
+        ...(small ? styles.stepBtnSmall : {}),
+        opacity: disabled || blocked ? 0.35 : 1,
+        cursor: disabled || blocked ? 'not-allowed' : 'pointer',
+      }}
+    >
+      {sign}
+    </button>
+  );
+  return (
+    <div style={styles.stepper}>
+      {btn(-1, '−', value <= Math.max(min, MIN_CAPACITY))}
+      <span style={{ ...styles.stepValue, fontSize: small ? '1.1rem' : '1.4rem' }}>{text ?? `${value}명`}</span>
+      {btn(1, '+', value >= MAX_CAPACITY)}
+    </div>
+  );
+}
 
 export default function AdminDashboard({ onBack }) {
   const [sessions, setSessions] = useState([]);
@@ -107,6 +138,7 @@ export default function AdminDashboard({ onBack }) {
         isStarted: false,
         startedAt: null,
         durationSec: DEFAULT_DURATION_SEC,
+        maxPlayers: DEFAULT_CAPACITY,
         // 진행 방식은 아직 미정. 강사가 다음 화면에서 고른다.
         mode: null,
         createdAt: Date.now()
@@ -165,7 +197,8 @@ export default function AdminDashboard({ onBack }) {
     const unsubscribeRooms = onSnapshot(roomsRef, (snapshot) => {
       const newRooms = snapshot.docs.map(doc => ({
         id: doc.id,
-        name: doc.data().name
+        name: doc.data().name,
+        maxPlayers: doc.data().maxPlayers
       }));
       newRooms.sort((a, b) => parseInt(a.id) - parseInt(b.id));
       setActiveRooms(newRooms);
@@ -174,15 +207,17 @@ export default function AdminDashboard({ onBack }) {
     return () => unsubscribeRooms();
   }, [selectedSessionCode]);
 
+  // 누가 입장할 때마다 방 문서가 바뀌므로, 방 id 목록이 달라질 때만 다시 구독한다.
+  const activeRoomIds = activeRooms.map(room => room.id).join(',');
   useEffect(() => {
-    if (!selectedSessionCode || activeRooms.length === 0) return;
+    if (!selectedSessionCode || !activeRoomIds) return;
 
-    const unsubscribes = activeRooms.map(room => {
-      const playersRef = collection(db, 'sessions', selectedSessionCode, 'rooms', room.id, 'players');
+    const unsubscribes = activeRoomIds.split(',').map(roomId => {
+      const playersRef = collection(db, 'sessions', selectedSessionCode, 'rooms', roomId, 'players');
       return onSnapshot(playersRef, (snap) => {
         setPlayerCounts(prev => ({
           ...prev,
-          [room.id]: snap.size
+          [roomId]: snap.size
         }));
       });
     });
@@ -190,7 +225,33 @@ export default function AdminDashboard({ onBack }) {
     return () => {
       unsubscribes.forEach(unsub => unsub());
     };
-  }, [selectedSessionCode, activeRooms]);
+  }, [selectedSessionCode, activeRoomIds]);
+
+  // 방당 인원(전체). 방마다 따로 정해 둔 값은 지워서 모든 방이 같은 인원이 되게 한다.
+  const handleSessionCapacity = async (next) => {
+    if (!selectedSession) return;
+    try {
+      const batch = writeBatch(db);
+      const sessionRef = doc(db, 'sessions', selectedSession.code);
+      batch.update(sessionRef, { maxPlayers: next });
+      activeRooms
+        .filter(room => room.maxPlayers !== undefined)
+        .forEach(room => batch.update(doc(sessionRef, 'rooms', room.id), { maxPlayers: deleteField() }));
+      await batch.commit();
+    } catch (error) {
+      console.error("Error setting capacity: ", error);
+    }
+  };
+
+  // 이 방만 다른 인원으로
+  const handleRoomCapacity = async (roomId, next) => {
+    if (!selectedSession) return;
+    try {
+      await updateDoc(doc(db, 'sessions', selectedSession.code, 'rooms', roomId), { maxPlayers: next });
+    } catch (error) {
+      console.error("Error setting room capacity: ", error);
+    }
+  };
 
   const handleAddRoom = async () => {
     if (!selectedSession) return;
@@ -224,12 +285,24 @@ export default function AdminDashboard({ onBack }) {
     if (!selectedSession) return;
     const minutes = clampMinutes(durationMin);
     try {
-      await updateDoc(doc(db, 'sessions', selectedSession.code), {
+      // 이전 판의 깃발·말 위치·차례가 남지 않도록 모든 방을 처음 상태로 되돌린다.
+      // 방 초기화와 시작 표시를 한 묶음으로 써서 일부만 반영되는 일이 없게 한다.
+      const roomsSnap = await getDocs(collection(db, 'sessions', selectedSession.code, 'rooms'));
+      const playerSnaps = await Promise.all(
+        roomsSnap.docs.map((room) => getDocs(collection(room.ref, 'players')))
+      );
+      const batch = writeBatch(db);
+      roomsSnap.docs.forEach((room, i) => {
+        const playerIds = playerSnaps[i].docs.map((p) => p.id);
+        batch.set(doc(room.ref, 'gameState', 'state'), createInitialGameState(playerIds));
+      });
+      batch.update(doc(db, 'sessions', selectedSession.code), {
         status: 'playing',
         isStarted: true,
         startedAt: Date.now(),
         durationSec: minutes * 60
       });
+      await batch.commit();
       setDurationMin(minutes);
     } catch (error) {
       console.error("Error starting game: ", error);
@@ -443,6 +516,15 @@ export default function AdminDashboard({ onBack }) {
 
                 <div style={styles.roomControl}>
                   <h3 style={{ margin: 0 }}>방 관리 (총 {activeRooms.length}개)</h3>
+                  <div style={styles.capacityControl}>
+                    <strong>방당 인원</strong>
+                    <Stepper
+                      label="방당 인원"
+                      value={getSessionCapacity(selectedSession)}
+                      disabled={selectedSession.status === 'playing'}
+                      onChange={handleSessionCapacity}
+                    />
+                  </div>
                 </div>
 
                 <div style={styles.roomListGrid}>
@@ -456,9 +538,16 @@ export default function AdminDashboard({ onBack }) {
                         X
                       </button>
                       <h4 style={{ margin: '0 0 10px 0', fontSize: '1.2rem' }}>{room.name}</h4>
-                      <div style={styles.participantCount}>
-                        👨‍🚀 {playerCounts[room.id] || 0} / 6명
-                      </div>
+                      {/* 이미 들어온 인원보다 적게는 줄일 수 없다 */}
+                      <Stepper
+                        small
+                        text={<span style={styles.participantCount}>{playerCounts[room.id] || 0} / {getRoomCapacity(selectedSession, room)}명</span>}
+                        label={`${room.name} 인원`}
+                        value={getRoomCapacity(selectedSession, room)}
+                        min={playerCounts[room.id] || 0}
+                        disabled={selectedSession.status === 'playing'}
+                        onChange={(next) => handleRoomCapacity(room.id, next)}
+                      />
                     </div>
                   ))}
                   
@@ -682,6 +771,44 @@ const styles = {
     borderRadius: '15px',
     border: '3px solid var(--color-black)',
     marginBottom: '20px',
+    flexWrap: 'wrap',
+    gap: '10px',
+  },
+  capacityControl: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '12px',
+    fontSize: '1.1rem',
+  },
+  stepper: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  stepBtn: {
+    width: '40px',
+    height: '40px',
+    padding: 0,
+    fontSize: '1.5rem',
+    lineHeight: 1,
+    fontFamily: 'inherit',
+    fontWeight: 'bold',
+    backgroundColor: 'var(--color-yellow)',
+    color: 'var(--color-black)',
+    border: '3px solid var(--color-black)',
+    borderRadius: '12px',
+  },
+  stepBtnSmall: {
+    width: '32px',
+    height: '32px',
+    fontSize: '1.2rem',
+    borderWidth: '2px',
+    borderRadius: '10px',
+  },
+  stepValue: {
+    minWidth: '52px',
+    textAlign: 'center',
+    fontWeight: 'bold',
   },
   addRoomBtn: {
     padding: '8px 15px',
@@ -788,6 +915,7 @@ const styles = {
     fontSize: '1.2rem',
     fontWeight: 'bold',
     color: 'var(--color-blue)',
+    whiteSpace: 'nowrap',
   },
   actionArea: {
     marginTop: '30px',

@@ -1,10 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { collection, doc, onSnapshot } from 'firebase/firestore';
 import SpaceBackground from '../components/SpaceBackground';
+import { getRoomCapacity } from '../utils/capacity';
 
 export default function RoomList({ sessionData, onSelectRoom, onBack }) {
   const [rooms, setRooms] = useState([]);
+  const [session, setSession] = useState(null);
+  const [playerCounts, setPlayerCounts] = useState({});
+
+  // 정원 기본값은 세션에 있다.
+  useEffect(() => {
+    if (!sessionData?.code) return;
+    return onSnapshot(doc(db, 'sessions', sessionData.code), (snap) => setSession(snap.data() ?? null));
+  }, [sessionData?.code]);
 
   useEffect(() => {
     if (!sessionData?.code) return;
@@ -18,6 +27,18 @@ export default function RoomList({ sessionData, onSelectRoom, onBack }) {
 
     return () => unsubscribe();
   }, [sessionData?.code]);
+
+  // 방별 현재 인원. 방 문서가 바뀔 때마다 다시 구독하지 않도록 방 id 목록에만 반응한다.
+  const roomIds = rooms.map((room) => room.id).join(',');
+  useEffect(() => {
+    if (!sessionData?.code || !roomIds) return;
+    const unsubscribes = roomIds.split(',').map((id) =>
+      onSnapshot(collection(db, 'sessions', sessionData.code, 'rooms', id, 'players'), (snap) => {
+        setPlayerCounts((prev) => ({ ...prev, [id]: snap.size }));
+      })
+    );
+    return () => unsubscribes.forEach((unsub) => unsub());
+  }, [sessionData?.code, roomIds]);
 
   const colors = ['var(--color-mint)', 'var(--color-pink)', 'var(--color-yellow)', 'var(--color-orange)', 'var(--color-purple)'];
 
@@ -38,19 +59,32 @@ export default function RoomList({ sessionData, onSelectRoom, onBack }) {
           {rooms.length === 0 ? (
             <p style={{ color: 'var(--color-white)' }}>개설된 우주 구역이 없습니다.</p>
           ) : (
-            rooms.map((room, idx) => (
-              <div 
-                key={room.id} 
-                className="room-card wobbly-hover"
-                style={{ ...styles.roomCard, backgroundColor: colors[idx % colors.length] }}
-                onClick={() => onSelectRoom(room.id)}
-              >
-                <h2 style={styles.roomName}>{room.name}</h2>
-                <div style={styles.roomInfo}>
-                  <button className="btn-wobbly" style={styles.joinButton}>입장 🚀</button>
+            rooms.map((room, idx) => {
+              const count = playerCounts[room.id] || 0;
+              const capacity = getRoomCapacity(session, room);
+              const isFull = count >= capacity;
+              return (
+                <div 
+                  key={room.id} 
+                  className={`room-card ${isFull ? '' : 'wobbly-hover'}`}
+                  style={{
+                    ...styles.roomCard,
+                    backgroundColor: colors[idx % colors.length],
+                    opacity: isFull ? 0.6 : 1,
+                    cursor: isFull ? 'not-allowed' : 'pointer',
+                  }}
+                  onClick={() => { if (!isFull) onSelectRoom(room.id); }}
+                >
+                  <h2 style={styles.roomName}>{room.name}</h2>
+                  <div style={styles.roomInfo}>
+                    <span style={styles.playerCount}>👨‍🚀 {count} / {capacity}명</span>
+                    <button className="btn-wobbly" style={styles.joinButton} disabled={isFull}>
+                      {isFull ? '가득 찼어요' : '입장 🚀'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

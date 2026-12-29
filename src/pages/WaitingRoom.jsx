@@ -4,11 +4,13 @@ import { collection, doc, onSnapshot, deleteDoc } from 'firebase/firestore';
 import SpaceBackground from '../components/SpaceBackground';
 import Planet from '../components/Planet';
 import { clearIdentity } from '../utils/playerIdentity';
+import { useRoomCapacity } from '../utils/useRoomCapacity';
 
 export default function WaitingRoom({ sessionData, onStartGame, onBack }) {
   const { code, nickname, character } = sessionData;
   const [participants, setParticipants] = useState([]);
   const [isGameStarted, setIsGameStarted] = useState(false);
+  const capacity = useRoomCapacity(code, sessionData?.roomId);
 
   const handleBackClick = async () => {
     if (sessionData?.playerId && code && sessionData?.roomId) {
@@ -87,7 +89,7 @@ export default function WaitingRoom({ sessionData, onStartGame, onBack }) {
         <div style={styles.contentArea}>
           {/* 왼쪽: 참가자 목록 */}
           <div style={styles.participantsSection}>
-            <h2 style={styles.sectionTitle}>👨‍🚀 현재 참가자 ({participants.length}/6)</h2>
+            <h2 style={styles.sectionTitle}>👨‍🚀 현재 참가자 ({participants.length}/{capacity})</h2>
             <div style={styles.participantList}>
               {participants.map((p) => (
                 <div key={p.id} style={{ 

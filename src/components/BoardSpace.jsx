@@ -12,6 +12,9 @@ const formatSpaceName = (name) => {
 export default function BoardSpace({ space, players = [], owners = [] }) {
   const isStart = space.id === 0;
   const isGoldenKey = space.type === 'goldenKey';
+  // 정원이 10명까지 늘어 한 칸에 몰리면 넘치므로, 많을수록 말과 깃발을 줄인다.
+  const tokenSize = players.length > 6 ? '3.4vmin' : '5vmin';
+  const crowdedFlags = owners.length > 4;
 
   return (
     <div 
@@ -27,9 +30,9 @@ export default function BoardSpace({ space, players = [], owners = [] }) {
       }}>
         {/* 소유자 깃발 표시 (카테고리명 바로 위, 여러 명일 경우 나란히) */}
         {owners.length > 0 && !isStart && !isGoldenKey && (
-          <div style={{ display: 'flex', gap: '4px', justifyContent: 'center', marginBottom: '2px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: crowdedFlags ? '2px' : '4px', justifyContent: 'center', marginBottom: '2px' }}>
             {owners.map((owner, idx) => (
-              <svg key={idx} width="20" height="30" viewBox="0 0 24 36" style={{ overflow: 'visible' }}>
+              <svg key={idx} width={crowdedFlags ? 12 : 20} height={crowdedFlags ? 18 : 30} viewBox="0 0 24 36" style={{ overflow: 'visible' }}>
                 {owner.character?.color === 'rainbow' && (
                   <defs>
                     <linearGradient id={`rainbow-flag-${space.id}-${idx}`} x1="0%" y1="0%" x2="100%" y2="100%">
@@ -61,8 +64,8 @@ export default function BoardSpace({ space, players = [], owners = [] }) {
           <div key={idx} title={p.name} style={{ margin: '-5px', filter: 'drop-shadow(0px 0px 8px rgba(255,255,255,0.9)) drop-shadow(0px 0px 3px rgba(255,255,255,1))' }}>
             <Planet 
               color={p.character?.color || 'var(--color-white)'} 
-              width="5vmin" 
-              height="5vmin" 
+              width={tokenSize} 
+              height={tokenSize} 
               isLocked={false} 
             />
           </div>

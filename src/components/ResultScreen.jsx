@@ -1,6 +1,9 @@
 import React, { useMemo } from 'react';
 import Planet from './Planet';
 
+// 어두운 행성 색 위에서는 순위 글자를 흰색으로 써야 읽힌다.
+const DARK_COLORS = ['var(--color-navy)', 'var(--color-brown)'];
+
 export default function ResultScreen({ players, landOwnership, onHome }) {
   
   const rankings = useMemo(() => {
@@ -27,13 +30,16 @@ export default function ResultScreen({ players, landOwnership, onHome }) {
     return rankedPlayers;
   }, [players, landOwnership]);
 
+  // 인원이 많으면 여백을 줄여 순위가 한 번에 더 많이 보이게 한다.
+  const compact = rankings.length > 6;
+
   return (
     <div style={styles.overlay}>
-      <div className="card-wobbly" style={styles.modal}>
+      <div className="card-wobbly" style={{ ...styles.modal, ...(compact ? { padding: '20px 25px' } : {}) }}>
         <h1 style={styles.title}>게임 종료! 🎉</h1>
-        <p style={styles.subtitle}>우주 탐험의 최종 결과를 확인하세요</p>
+        <p style={{ ...styles.subtitle, ...(compact ? { marginBottom: '10px' } : {}) }}>우주 탐험의 최종 결과를 확인하세요</p>
 
-        <div style={styles.rankingList}>
+        <div style={{ ...styles.rankingList, ...(compact ? { gap: '10px', marginBottom: '15px' } : {}) }}>
           {rankings.map((p, index) => {
             const isFirst = index === 0;
             return (
@@ -43,11 +49,16 @@ export default function ResultScreen({ players, landOwnership, onHome }) {
                 style={{ 
                   ...styles.rankItem, 
                   ...(isFirst ? styles.firstPlace : {}),
+                  ...(compact ? { padding: isFirst ? '12px 20px' : '6px 20px' } : {}),
                   borderColor: p.character?.color || 'var(--color-white)'
                 }}
               >
                 <div style={styles.rankInfo}>
-                  <div style={{ ...styles.rankBadge, backgroundColor: p.character?.color || 'var(--color-white)' }}>
+                  <div style={{
+                    ...styles.rankBadge,
+                    backgroundColor: p.character?.color || 'var(--color-white)',
+                    ...(DARK_COLORS.includes(p.character?.color) ? { color: 'white', textShadow: 'none' } : {}),
+                  }}>
                     {isFirst ? '👑 1위' : `${index + 1}위`}
                   </div>
                   <div className="result-player-info">
@@ -93,6 +104,7 @@ const styles = {
   modal: {
     width: '100%',
     maxWidth: '600px',
+    maxHeight: '100%',
     backgroundColor: 'var(--color-blue)',
     padding: '40px 30px',
     display: 'flex',
@@ -112,6 +124,11 @@ const styles = {
   },
   rankingList: {
     width: '100%',
+    // 인원이 많으면 순위 목록만 스크롤한다. 여백은 1위 카드의 확대·그림자가 잘리지 않게 둔 것.
+    flex: '0 1 auto',
+    minHeight: 0,
+    overflowY: 'auto',
+    padding: '10px 18px',
     display: 'flex',
     flexDirection: 'column',
     gap: '15px',
@@ -119,6 +136,7 @@ const styles = {
   },
   rankItem: {
     display: 'flex',
+    flexShrink: 0,
     justifyContent: 'space-between',
     alignItems: 'center',
     backgroundColor: 'var(--color-white)',

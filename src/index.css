@@ -10,6 +10,10 @@
   --color-pink: #FF66A3;
   --color-mint: #00C996;
   --color-blue: #3EA1FF;
+  --color-purple: #9B5CFF;
+  --color-lime: #B4EC51;
+  --color-brown: #8B5A2B;
+  --color-navy: #2A3B8F;
   --color-white: #FFFFFF;
   --color-black: #111111;
 
@@ -228,6 +232,11 @@ h1, h2, h3, h4, h5, h6 {
   .ship-grid {
     grid-template-columns: repeat(3, 1fr) !important;
   }
+  /* 정원이 6명을 넘어 행성이 7~10개일 때 */
+  .ship-grid.ship-grid-many {
+    grid-template-columns: repeat(5, 1fr) !important;
+    gap: 14px !important;
+  }
 }
 
 @media (max-width: 480px) {
@@ -248,6 +257,9 @@ h1, h2, h3, h4, h5, h6 {
     gap: 8px !important;
     padding: 0 !important;
     margin-bottom: 10px !important;
+  }
+  .ship-grid.ship-grid-many {
+    grid-template-columns: repeat(3, 1fr) !important;
   }
   .ship-card {
     padding: 8px !important;

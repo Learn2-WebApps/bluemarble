@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { collection, doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
-import { createPlayerId, saveIdentity } from '../utils/playerIdentity';
+import { collection, onSnapshot } from 'firebase/firestore';
+import { saveIdentity } from '../utils/playerIdentity';
+import { joinRoom, JoinError } from '../utils/joinRoom';
+import { useRoomCapacity } from '../utils/useRoomCapacity';
+import { planetsForCapacity } from '../data/planets';
 import SpaceBackground from '../components/SpaceBackground';
 import Planet from '../components/Planet';
 
@@ -9,6 +12,8 @@ export default function CharacterSelect({ sessionData, onSelectCharacter, onBack
   const [selectedShipId, setSelectedShipId] = useState(null);
   const [takenShips, setTakenShips] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const capacity = useRoomCapacity(sessionData?.code, sessionData?.roomId);
 
   useEffect(() => {
     if (!sessionData?.code || !sessionData?.roomId) return;
@@ -31,54 +36,29 @@ export default function CharacterSelect({ sessionData, onSelectCharacter, onBack
     return () => unsubscribe();
   }, [sessionData?.code, sessionData?.roomId, selectedShipId]);
 
-  const baseShips = [
-    { id: 'red', color: 'var(--color-red)', label: '레드 행성' },
-    { id: 'blue', color: 'var(--color-blue)', label: '블루 행성' },
-    { id: 'mint', color: 'var(--color-mint)', label: '민트 행성' },
-    { id: 'yellow', color: 'var(--color-yellow)', label: '옐로우 행성' },
-    { id: 'pink', color: 'var(--color-pink)', label: '핑크 행성' },
-    { id: 'rainbow', color: 'rainbow', label: '무지개 행성' }
-  ];
-
-  const ships = baseShips.map(ship => ({
+  const ships = planetsForCapacity(capacity).map(ship => ({
     ...ship,
     isLocked: !!takenShips[ship.id],
     owner: takenShips[ship.id] || null
   }));
 
+  const isFull = Object.keys(takenShips).length >= capacity;
+
   const handleConfirm = async () => {
-    if (!selectedShipId || isSubmitting) return;
+    if (!selectedShipId || isSubmitting || isFull) return;
+    setErrorMsg('');
     
     setIsSubmitting(true);
     try {
       // 이 화면은 "신규 입장" 전용이다. 저장된 playerId 를 재사용하면 같은 브라우저의
       // 다른 참가자와 ID 를 공유하게 되어 서로의 문서를 덮어쓴다.
       // 복귀(재입장)는 Start.jsx 의 검증 경로에서만 처리하므로 여기서는 항상 새로 발급한다.
-      const playersPath = ['sessions', sessionData.code, 'rooms', sessionData.roomId, 'players'];
-
-      let playerId = null;
-      let playerRef = null;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const candidateId = createPlayerId();
-        const candidateRef = doc(db, ...playersPath, candidateId);
-        // 이미 쓰이는 ID 면 남의 문서를 덮어쓰게 되므로 다시 뽑는다.
-        const existing = await getDoc(candidateRef);
-        if (!existing.exists()) {
-          playerId = candidateId;
-          playerRef = candidateRef;
-          break;
-        }
-      }
-
-      if (!playerId) {
-        throw new Error('사용 가능한 playerId 를 발급하지 못했습니다.');
-      }
-
-      // 위에서 문서가 없음을 확인했으므로 이 setDoc 은 기존 참가자를 덮어쓰지 않는다.
-      await setDoc(playerRef, {
+      // 정원과 행성 중복 검사도 joinRoom 이 입장과 동시에 처리한다.
+      const playerId = await joinRoom({
+        code: sessionData.code,
+        roomId: sessionData.roomId,
         nickname: sessionData.nickname,
-        color: selectedShipId,
-        joinedAt: Date.now()
+        color: selectedShipId
       });
 
       // 방금 발급한 신원만 저장한다. 이후 크래시/새로고침 시 복귀에 쓰인다.
@@ -92,6 +72,7 @@ export default function CharacterSelect({ sessionData, onSelectCharacter, onBack
       onSelectCharacter(selectedShip, playerId);
     } catch (error) {
       console.error("Error setting player data: ", error);
+      setErrorMsg(error instanceof JoinError ? error.message : '입장하지 못했어요. 다시 눌러주세요.');
       setIsSubmitting(false);
     }
   };
@@ -109,7 +90,7 @@ export default function CharacterSelect({ sessionData, onSelectCharacter, onBack
         
         <p className="select-subtitle" style={styles.subtitle}>탐험을 함께할 나만의 행성을 골라주세요!</p>
 
-        <div className="ship-grid" style={styles.shipGrid}>
+        <div className={`ship-grid ${ships.length > 6 ? 'ship-grid-many' : ''}`} style={styles.shipGrid}>
           {ships.map((ship) => (
             <div 
               key={ship.id} 
@@ -134,9 +115,13 @@ export default function CharacterSelect({ sessionData, onSelectCharacter, onBack
           ))}
         </div>
 
+        {(isFull && !isSubmitting ? (
+          <p style={styles.notice}>방이 가득 찼어요 ({capacity}명). 다른 방을 골라주세요.</p>
+        ) : errorMsg && <p style={styles.notice}>{errorMsg}</p>)}
+
         <button 
           className="btn-wobbly select-confirm" 
-          style={{ ...styles.confirmButton, opacity: selectedShipId ? 1 : 0.5 }}
+          style={{ ...styles.confirmButton, opacity: selectedShipId && !isFull ? 1 : 0.5 }}
           onClick={handleConfirm}
         >
           준비 완료 🚀
@@ -243,6 +228,16 @@ const styles = {
     top: '-10px',
     right: '-10px',
     transform: 'rotate(10deg)',
+  },
+  notice: {
+    margin: '0 0 12px 0',
+    padding: '8px 16px',
+    fontSize: '1rem',
+    fontWeight: 'bold',
+    color: '#D32F2F',
+    backgroundColor: 'rgba(255,255,255,0.9)',
+    border: '2px solid #D32F2F',
+    borderRadius: '10px',
   },
   confirmButton: {
     fontSize: '1.3rem',
